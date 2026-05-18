@@ -22,6 +22,12 @@ try:
 except ImportError:
     mark_boundaries = None
 
+try:
+    from skimage.filters import laplace, sobel
+except ImportError:
+    laplace = None
+    sobel = None
+
 
 class PatchedDense(Dense):
     def __init__(self, *args, quantization_config=None, **kwargs):
@@ -46,6 +52,29 @@ CLASS_DISPLAY = {
 }
 # Order used in the PDF probability section (matches common clinical listing).
 CLASS_PDF_ORDER = ["meningioma", "glioma", "pituitary", "notumor"]
+
+# Upload gate — block non-MRI images before tumor classification.
+MIN_PREDICTION_CONFIDENCE = 0.48
+MIN_TOP1_TOP2_MARGIN = 0.08
+COLOR_CHANNEL_MEAN_DIFF_THRESHOLD = 16.0
+COLOR_SATURATION_MEAN_THRESHOLD = 0.12
+MRI_GATE_STATS_PATH = os.path.join(settings.BASE_DIR, "models", "mri_gate_stats.npz")
+NATURAL_PHOTO_LAPLACIAN_VAR_THRESHOLD = 11000.0
+NATURAL_PHOTO_EDGE_MEAN_THRESHOLD = 142.0
+
+INVALID_NOT_MRI_MESSAGE = (
+    "Invalid MRI image. Please upload a valid brain MRI scan (grayscale). "
+    "Color photos and non-medical images cannot be analyzed."
+)
+INVALID_NOT_BRAIN_MRI_MESSAGE = (
+    "This does not appear to be a brain MRI scan. Please upload an appropriate "
+    "brain MRI image for analysis."
+)
+OUT_OF_SCOPE_MESSAGE = (
+    "This image is not available for testing with this system. "
+    "Only Glioma, Meningioma, Pituitary, and No Tumor classes are supported. "
+    "Please upload a supported brain MRI slice."
+)
 
 # Footer (two-column template) — edit if your roster changes.
 REPORT_AUTHOR_LINE_1 = "Faizan Ali (FA22-BSCS-187)"
@@ -573,6 +602,193 @@ def download_report_pdf(request):
     )
 
 
+def _load_rgb_uint8(image_path, image_size=128):
+    img = load_img(image_path, target_size=(image_size, image_size))
+    return img_to_array(img).astype(np.float32)
+
+
+def _is_color_non_mri(rgb_uint8):
+    r = rgb_uint8[:, :, 0]
+    g = rgb_uint8[:, :, 1]
+    b = rgb_uint8[:, :, 2]
+    channel_diff = (np.abs(r - g) + np.abs(r - b) + np.abs(g - b)) / 3.0
+    mean_diff = float(np.mean(channel_diff))
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    saturation = (max_c - min_c) / (max_c + 1.0)
+    mean_sat = float(np.mean(saturation))
+    if mean_diff >= COLOR_CHANNEL_MEAN_DIFF_THRESHOLD:
+        return True
+    if mean_diff >= 10.0 and mean_sat >= COLOR_SATURATION_MEAN_THRESHOLD:
+        return True
+    return False
+
+
+def _image_feature_vector(rgb_uint8):
+    gray = np.mean(rgb_uint8, axis=2)
+    if laplace is None or sobel is None:
+        lap_var = float(np.var(gray))
+        edge_mean = 0.0
+    else:
+        gray_norm = gray / 255.0
+        lap_var = float(np.var(laplace(gray_norm)))
+        edge_mean = float(np.mean(sobel(gray_norm)))
+    std = float(np.std(gray))
+    mean = float(np.mean(gray))
+    frac_dark = float(np.mean(gray < 28))
+    height, width = gray.shape
+    center_y, center_x = height // 2, width // 2
+    yy, xx = np.ogrid[:height, :width]
+    radius = np.sqrt((xx - center_x) ** 2 + (yy - center_y) ** 2)
+    ring = float(np.mean(gray[radius < height * 0.28]) - np.mean(gray[radius > height * 0.38]))
+    hist, _ = np.histogram(gray, bins=16, range=(0, 255))
+    hist = hist / (hist.sum() + 1e-8)
+    hist_entropy = float(-np.sum(hist * np.log(hist + 1e-8)))
+    return np.array(
+        [lap_var, edge_mean, std, mean, frac_dark, ring, hist_entropy],
+        dtype=np.float64,
+    )
+
+
+def _mahalanobis_distance(feature_vec, mu, inv_cov):
+    delta = feature_vec - mu
+    return float(np.sqrt(delta @ inv_cov @ delta))
+
+
+def _is_known_mri_filename(name):
+    """Use dataset naming convention so junk test uploads are not used for calibration."""
+    return name.startswith(("Te-", "Tr-"))
+
+
+def _build_mri_gate_stats_from_folder(folder_path, max_images=250):
+    if laplace is None or sobel is None or not os.path.isdir(folder_path):
+        return None
+    vectors = []
+    for name in sorted(os.listdir(folder_path)):
+        if len(vectors) >= max_images:
+            break
+        lower = name.lower()
+        if not lower.endswith((".jpg", ".jpeg", ".png")):
+            continue
+        if name.startswith(("lime_", "xai_", "lime", "xai")):
+            continue
+        if not _is_known_mri_filename(name):
+            continue
+        path = os.path.join(folder_path, name)
+        try:
+            vectors.append(_image_feature_vector(_load_rgb_uint8(path)))
+        except Exception:
+            continue
+    if len(vectors) < 12:
+        return None
+    matrix = np.stack(vectors, axis=0)
+    mu = matrix.mean(axis=0)
+    cov = np.cov(matrix.T) + np.eye(matrix.shape[1]) * 1e-2
+    inv_cov = np.linalg.inv(cov)
+    distances = [_mahalanobis_distance(vec, mu, inv_cov) for vec in vectors]
+    threshold = float(np.max(distances) * 1.08)
+    return mu, inv_cov, threshold
+
+
+def _load_mri_gate_stats():
+    if os.path.isfile(MRI_GATE_STATS_PATH):
+        try:
+            data = np.load(MRI_GATE_STATS_PATH)
+            if "mu" in data and "inv_cov" in data and "threshold" in data:
+                return data["mu"], data["inv_cov"], float(data["threshold"])
+        except Exception:
+            pass
+    for folder in (
+        str(settings.MEDIA_ROOT),
+        os.path.join(settings.BASE_DIR, "uploads"),
+    ):
+        stats = _build_mri_gate_stats_from_folder(folder)
+        if stats is not None:
+            os.makedirs(os.path.dirname(MRI_GATE_STATS_PATH), exist_ok=True)
+            mu, inv_cov, threshold = stats
+            np.savez(
+                MRI_GATE_STATS_PATH,
+                mu=mu,
+                inv_cov=inv_cov,
+                threshold=threshold,
+            )
+            _log_pipeline(f"MRI gate stats saved from {folder}")
+            return stats
+    return None, None, None
+
+
+def _looks_like_natural_photo(rgb_uint8):
+    if laplace is None or sobel is None:
+        return False
+    features = _image_feature_vector(rgb_uint8)
+    lap_var, edge_mean = float(features[0]), float(features[1])
+    return (
+        lap_var >= NATURAL_PHOTO_LAPLACIAN_VAR_THRESHOLD
+        and edge_mean >= NATURAL_PHOTO_EDGE_MEAN_THRESHOLD
+    )
+
+
+def _matches_mri_distribution(rgb_uint8):
+    if MRI_GATE_MU is None or MRI_GATE_INV_COV is None or MRI_GATE_THRESHOLD is None:
+        return True
+    distance = _mahalanobis_distance(
+        _image_feature_vector(rgb_uint8), MRI_GATE_MU, MRI_GATE_INV_COV
+    )
+    return distance <= MRI_GATE_THRESHOLD
+
+
+def _grayscale_mri_heuristics(rgb_uint8):
+    gray = np.mean(rgb_uint8, axis=2)
+    std = float(np.std(gray))
+    mean = float(np.mean(gray))
+    frac_dark = float(np.mean(gray < 28))
+    frac_bright = float(np.mean(gray > 235))
+    if std < 11.0 or std > 92.0:
+        return False
+    if mean < 18.0 or mean > 215.0:
+        return False
+    if frac_bright > 0.55:
+        return False
+    if frac_dark < 0.04 and std < 22.0:
+        return False
+    if _looks_like_natural_photo(rgb_uint8):
+        return False
+    if not _matches_mri_distribution(rgb_uint8):
+        return False
+    return True
+
+
+def _prediction_uncertain(pred_vec):
+    sorted_probs = np.sort(pred_vec)[::-1]
+    top_conf = float(sorted_probs[0])
+    margin = float(sorted_probs[0] - sorted_probs[1])
+    entropy = float(-np.sum(pred_vec * np.log(np.clip(pred_vec, 1e-8, 1.0))))
+    if top_conf < MIN_PREDICTION_CONFIDENCE:
+        return True
+    if margin < MIN_TOP1_TOP2_MARGIN:
+        return True
+    if entropy > 1.32:
+        return True
+    return False
+
+
+MRI_GATE_MU, MRI_GATE_INV_COV, MRI_GATE_THRESHOLD = _load_mri_gate_stats()
+if MRI_GATE_THRESHOLD is not None:
+    _log_pipeline("MRI upload gate statistics loaded")
+else:
+    _log_pipeline("MRI upload gate unavailable — using color/heuristic checks only")
+
+
+def validate_upload(image_path):
+    """Return (None, None) if OK, else (error_code, message)."""
+    rgb_uint8 = _load_rgb_uint8(image_path)
+    if _is_color_non_mri(rgb_uint8):
+        return "invalid_not_mri", INVALID_NOT_MRI_MESSAGE
+    if not _grayscale_mri_heuristics(rgb_uint8):
+        return "invalid_not_brain_mri", INVALID_NOT_BRAIN_MRI_MESSAGE
+    return None, None
+
+
 def predict_tumor(image_path):
     image_size = 128
     img = load_img(image_path, target_size=(image_size, image_size))
@@ -581,6 +797,8 @@ def predict_tumor(image_path):
 
     predictions = model.predict(img_array, verbose=0)
     pred_vec = predictions[0]
+    if _prediction_uncertain(pred_vec):
+        return None
     predicted_class_index = int(np.argmax(pred_vec))
     confidence_score = float(np.max(pred_vec))
     probs = {class_labels[i]: float(pred_vec[i]) for i in range(len(class_labels))}
@@ -589,6 +807,18 @@ def predict_tumor(image_path):
     if top_key == "notumor":
         return "No Tumor", confidence_score, probs, top_key
     return f"Tumor: {top_key}", confidence_score, probs, top_key
+
+
+def _render_rejection(request, message, filename):
+    return render(
+        request,
+        "index.html",
+        {
+            "result": None,
+            "validation_error": message,
+            "file_path": f"{settings.MEDIA_URL}{filename}",
+        },
+    )
 
 
 def generate_xai_overlay(image_path):
@@ -702,8 +932,18 @@ def index(request):
         filename = storage.save(uploaded_file.name, uploaded_file)
         file_location = storage.path(filename)
 
-        _log_pipeline("File saved - running prediction (25%)")
-        result, confidence, probs, top_key = predict_tumor(file_location)
+        _log_pipeline("File saved - validating upload (15%)")
+        reject_code, reject_msg = validate_upload(file_location)
+        if reject_code:
+            _log_pipeline(f"Upload rejected: {reject_code}")
+            return _render_rejection(request, reject_msg, filename)
+
+        _log_pipeline("Validation passed - running prediction (25%)")
+        prediction = predict_tumor(file_location)
+        if prediction is None:
+            _log_pipeline("Upload rejected: out_of_scope (low confidence)")
+            return _render_rejection(request, OUT_OF_SCOPE_MESSAGE, filename)
+        result, confidence, probs, top_key = prediction
         xai_path = None
         lime_path = None
         try:
