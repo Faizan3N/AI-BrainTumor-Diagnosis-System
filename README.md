@@ -65,13 +65,16 @@ Evaluated on a held-out test set of **1,600 MRI images** (400 per class) from co
 
 The system automatically generates professional structured PDF diagnostic reports for every analysis. Below are real reports produced by the system.
 
-**Report 1 — BT-20260411-001** &nbsp;|&nbsp; 11 Apr 2026 &nbsp;|&nbsp; Pituitary Detected &nbsp;|&nbsp; 100.00% Confidence
+**Report 1 — BT-20260415-165434-7BAA** &nbsp;|&nbsp; 15 Apr 2026 &nbsp;|&nbsp; Meningioma Detected &nbsp;|&nbsp; 100.00% Confidence
 
-![Report 1 - Pituitary Detected](assets/report_pituitary.png)
+![Report 1 - Meningioma Detected](assets/report_meningioma.jpeg)
 
-**Report 2 — BT-20260415-165434-7BAA** &nbsp;|&nbsp; 15 Apr 2026 &nbsp;|&nbsp; Meningioma Detected &nbsp;|&nbsp; 100.00% Confidence
 
-![Report 2 - Meningioma Detected](assets/report_meningioma.png)
+**Report 2 — BT-20260411-001** &nbsp;|&nbsp; 20 May 2026 &nbsp;|&nbsp; Pituitary Detected &nbsp;|&nbsp; 100.00% Confidence
+
+![Report 2 - Pituitary Detected](assets/report_pituitary.jpeg)
+
+
 
 ---
 
